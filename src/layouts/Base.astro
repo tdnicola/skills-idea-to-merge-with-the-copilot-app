@@ -144,6 +144,10 @@ const { title = "Mona's Bookmark Manager App" } = Astro.props;
         font-size: 0.8rem;
         font-weight: 500;
       }
+      .error { margin: 0; font-size: 0.8rem; color: #dc2626; }
+      input[aria-invalid="true"] { border-color: #dc2626; }
+      .bookmark a.slug { text-decoration: none; color: inherit; }
+      .bookmark a.slug:hover { text-decoration: underline; }
       .empty {
         margin: 0;
         padding: 1.5rem;

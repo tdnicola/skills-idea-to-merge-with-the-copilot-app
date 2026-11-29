@@ -1,9 +1,10 @@
 ---
 // Markup renders during the static build. All dynamic behavior and every
 // browser-only API (localStorage, clipboard) lives in the client <script>
-// below, which Astro runs only in the browser.
+// below, which Astro bundles for the browser only. Pure logic lives in
+// src/lib/bookmarks.ts so it can be unit tested without a browser.
 ---
-<form id="add-bookmark" novalidate>
+<form id="add-bookmark" novalidate onsubmit="event.preventDefault()">
   <div class="field">
     <label for="url">Link to save</label>
     <input
@@ -13,7 +14,7 @@
       inputmode="url"
       autocomplete="off"
       spellcheck="false"
-      placeholder="https://example.com"
+      placeholder="example.com or https://example.com"
       aria-describedby="url-error"
       required
     />
@@ -22,7 +23,7 @@
   <button type="submit">Add bookmark</button>
 </form>
 
-<p class="hint">Paste a URL and select <strong>Add bookmark</strong> to generate its short <code>mona-</code> slug.</p>
+<p class="hint">Paste a URL — with or without <code>https://</code> — and select <strong>Add bookmark</strong> to generate its short <code>mona-</code> slug.</p>
 
 <p id="empty-state" class="empty">No bookmarks yet — add your first link above.</p>
 
@@ -36,10 +37,15 @@
 </ul>
 
 <script>
-  type Bookmark = { id: string; url: string; slug: string };
-
-  const STORAGE_KEY = 'mona-bookmarks';
-  const ALPHABET = '0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ';
+  import {
+    SEPARATOR,
+    STORAGE_KEY,
+    generateSlug,
+    normalizeUrl,
+    parseStoredBookmarks,
+    serializeBookmarks,
+    type Bookmark,
+  } from '../lib/bookmarks';
 
   const form = document.getElementById('add-bookmark') as HTMLFormElement;
   const input = document.getElementById('url') as HTMLInputElement;
@@ -49,27 +55,7 @@
   const listHeader = document.getElementById('list-header') as HTMLElement;
   const clearAll = document.getElementById('clear-all') as HTMLButtonElement;
 
-  function load(): Bookmark[] {
-    try {
-      const parsed = JSON.parse(localStorage.getItem(STORAGE_KEY) ?? '[]');
-      if (!Array.isArray(parsed)) return [];
-      return parsed.filter(
-        (b) => b && typeof b.id === 'string' && typeof b.url === 'string' && typeof b.slug === 'string',
-      );
-    } catch {
-      return [];
-    }
-  }
-
-  function save(items: Bookmark[]) {
-    try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(items));
-    } catch {
-      showError('Could not save to browser storage.');
-    }
-  }
-
-  let bookmarks = load();
+  let bookmarks: Bookmark[] = [];
 
   function showError(message: string) {
     errorEl.textContent = message;
@@ -83,22 +69,31 @@
     input.removeAttribute('aria-invalid');
   }
 
-  function parseUrl(raw: string): string | null {
+  function load(): Bookmark[] {
     try {
-      const url = new URL(raw.trim());
-      return url.protocol === 'http:' || url.protocol === 'https:' ? url.href : null;
+      return parseStoredBookmarks(localStorage.getItem(STORAGE_KEY));
     } catch {
-      return null;
+      return [];
     }
   }
 
-  function makeSlug(existing: Set<string>): string {
-    let slug: string;
-    do {
-      const bytes = crypto.getRandomValues(new Uint8Array(4));
-      slug = 'mona-' + Array.from(bytes, (b) => ALPHABET[b % ALPHABET.length]).join('');
-    } while (existing.has(slug));
-    return slug;
+  function save() {
+    try {
+      localStorage.setItem(STORAGE_KEY, serializeBookmarks(bookmarks));
+    } catch {
+      showError('Could not save to browser storage, so this bookmark will not persist.');
+    }
+  }
+
+  function button(label: string, ariaLabel: string, action: string, slug: string) {
+    const el = document.createElement('button');
+    el.type = 'button';
+    el.className = 'secondary';
+    el.textContent = label;
+    el.setAttribute('aria-label', ariaLabel);
+    el.dataset.action = action;
+    el.dataset.slug = slug;
+    return el;
   }
 
   function render() {
@@ -107,94 +102,96 @@
         const li = document.createElement('li');
         li.className = 'bookmark';
 
-        const slug = document.createElement('a');
-        slug.className = 'slug';
-        slug.href = b.url;
-        slug.target = '_blank';
-        slug.rel = 'noopener noreferrer';
-        slug.textContent = b.slug;
+        const entry = document.createElement('p');
+        entry.className = 'entry';
 
-        const url = document.createElement('span');
+        const url = document.createElement('a');
         url.className = 'url';
+        url.href = b.url;
+        url.target = '_blank';
+        url.rel = 'noopener noreferrer';
         url.textContent = b.url;
 
-        const copy = document.createElement('button');
-        copy.type = 'button';
-        copy.className = 'copy';
-        copy.textContent = 'Copy';
-        copy.setAttribute('aria-label', `Copy slug ${b.slug}`);
-        copy.dataset.action = 'copy';
-        copy.dataset.id = b.id;
+        const sep = document.createElement('span');
+        sep.className = 'sep';
+        sep.textContent = SEPARATOR;
 
-        const del = document.createElement('button');
-        del.type = 'button';
-        del.className = 'copy delete';
-        del.textContent = 'Delete';
-        del.setAttribute('aria-label', `Delete bookmark ${b.slug}`);
-        del.dataset.action = 'delete';
-        del.dataset.id = b.id;
+        const slug = document.createElement('span');
+        slug.className = 'slug';
+        slug.textContent = b.slug;
 
-        li.append(slug, url, copy, del);
+        entry.append(url, sep, slug);
+        li.append(
+          entry,
+          button('Copy', `Copy slug ${b.slug}`, 'copy', b.slug),
+          button('Delete', `Delete bookmark ${b.slug}`, 'delete', b.slug),
+        );
         return li;
       }),
     );
-    const has = bookmarks.length > 0;
-    emptyState.hidden = has;
-    listHeader.hidden = !has;
+    emptyState.hidden = bookmarks.length > 0;
+    listHeader.hidden = bookmarks.length === 0;
   }
 
+  // Attach the submit handler first, and call preventDefault() before
+  // anything else, so no error can ever cause a native submit/reload.
   form.addEventListener('submit', (event) => {
     event.preventDefault();
-    const raw = input.value;
-    if (!raw.trim()) {
-      showError('Enter a URL to save.');
-      return;
+    try {
+      if (!input.value.trim()) {
+        showError('Enter a URL to save.');
+        return;
+      }
+      const url = normalizeUrl(input.value);
+      if (!url) {
+        showError('That does not look like a valid web address. Try something like example.com.');
+        return;
+      }
+      clearError();
+      const slug = generateSlug(new Set(bookmarks.map((b) => b.slug)));
+      bookmarks = [{ url, slug }, ...bookmarks];
+      save();
+      render();
+      form.reset();
+      input.focus();
+    } catch {
+      showError('Something went wrong saving that link. Please try again.');
     }
-    const url = parseUrl(raw);
-    if (!url) {
-      showError('Enter a valid http:// or https:// URL, like https://example.com.');
-      return;
-    }
-    clearError();
-    const slug = makeSlug(new Set(bookmarks.map((b) => b.slug)));
-    bookmarks = [{ id: crypto.randomUUID(), url, slug }, ...bookmarks];
-    save(bookmarks);
-    render();
-    form.reset();
-    input.focus();
   });
 
   input.addEventListener('input', clearError);
 
   list.addEventListener('click', async (event) => {
-    const btn = (event.target as HTMLElement).closest<HTMLButtonElement>('button[data-action]');
-    if (!btn) return;
-    const item = bookmarks.find((b) => b.id === btn.dataset.id);
-    if (!item) return;
+    const target = event.target;
+    if (!(target instanceof Element)) return;
+    const btn = target.closest<HTMLButtonElement>('button[data-action]');
+    const slug = btn?.dataset.slug;
+    if (!btn || !slug) return;
     if (btn.dataset.action === 'delete') {
-      bookmarks = bookmarks.filter((b) => b.id !== item.id);
-      save(bookmarks);
+      bookmarks = bookmarks.filter((b) => b.slug !== slug);
+      save();
       render();
       input.focus();
-    } else {
-      try {
-        await navigator.clipboard.writeText(item.slug);
-        btn.textContent = 'Copied';
-        setTimeout(() => (btn.textContent = 'Copy'), 1500);
-      } catch {
-        btn.textContent = 'Failed';
-        setTimeout(() => (btn.textContent = 'Copy'), 1500);
-      }
+      return;
     }
+    let label = 'Copied';
+    try {
+      await navigator.clipboard.writeText(slug);
+    } catch {
+      label = 'Copy failed';
+    }
+    btn.textContent = label;
+    setTimeout(() => (btn.textContent = 'Copy'), 1500);
   });
 
   clearAll.addEventListener('click', () => {
     if (!confirm('Remove all saved bookmarks?')) return;
     bookmarks = [];
-    save(bookmarks);
+    save();
     render();
     input.focus();
   });
 
+  bookmarks = load();
   render();
 </script>
